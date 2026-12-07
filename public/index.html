@@ -1,0 +1,514 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='7' fill='%230b5cad'/%3E%3Cpath d='M6 23 L12 16 L17 19 L26 9' stroke='white' stroke-width='2.4' fill='none' stroke-linecap='round' stroke-linejoin='round'/%3E%3Ccircle cx='26' cy='9' r='2.6' fill='%23ffd43b'/%3E%3C/svg%3E">
+  <title>水位流量关系曲线定线工具 · 水文整编</title>
+  <link rel="stylesheet" href="assets/styles.css">
+</head>
+<body>
+<div id="app" v-cloak>
+  <!-- ============ 顶栏 ============ -->
+  <header class="topbar">
+    <div class="brand">
+      <div class="brand-mark">水</div>
+      <div class="brand-text">
+        <h1>水位流量关系曲线定线工具</h1>
+        <div class="brand-sub">{{ station.name || '水文站' }}（{{ station.code }}）· {{ station.year }} 年度汛后整编 · {{ station.river }} · {{ station.datum }}</div>
+      </div>
+    </div>
+    <div class="top-actions">
+      <span class="save-state" :class="saveState">
+        <span class="save-dot"></span>{{ saveText }}
+      </span>
+      <button class="btn" @click="openPoints">测点数据</button>
+      <button class="btn" @click="exportReport">导出检验报告</button>
+      <button class="btn btn-ghost" @click="openConfirmReset">重置示例数据</button>
+    </div>
+  </header>
+
+  <div v-if="!apiOk && state" class="banner banner-warn">
+    <b>未连接 PHP 后端。</b>请在项目根目录运行 <code>./start.sh</code>（默认 8080 端口）后访问
+    <code>http://127.0.0.1:8080/</code>。当前页面仍可用浏览器内置同构计算完成定线与三检，但数据仅存于本浏览器。
+  </div>
+
+  <div v-if="!state" class="loading-card">
+    <template v-if="loadError">
+      <div class="loading-err">⚠ {{ loadError }}</div>
+      <button class="btn btn-primary" @click="load">重新连接</button>
+    </template>
+    <template v-else><div class="loading-spinner"></div><div>正在加载整编数据…</div></template>
+  </div>
+
+  <main class="layout" v-if="state">
+    <!-- ============ 左栏：分期 / 曲线 ============ -->
+    <aside class="side-left">
+      <section class="panel">
+        <div class="panel-h">分期定线
+          <button class="btn-mini" @click="openPeriodModal">＋ 新增分期</button>
+        </div>
+        <div class="period-list">
+          <div v-for="p in periods" :key="p.id"
+               class="period-card" :class="{active: p.id === activePeriodId}"
+               :style="{'--pc': p.color}" @click="selectPeriod(p.id)">
+            <div class="period-top">
+              <span class="period-index">{{ p.index }}</span>
+              <span class="period-name">{{ p.name }}</span>
+              <span class="period-status" :class="periodStatus(p.id).cls" :title="periodStatus(p.id).text">{{ periodStatus(p.id).icon }}</span>
+            </div>
+            <div class="period-range">{{ p.start }} ~ {{ p.end }}</div>
+            <div class="period-meta">{{ periodPointCount(p.id) }} 个实测点 · {{ curvesOfPeriod(p.id).length }} 条曲线</div>
+          </div>
+        </div>
+        <p class="hint">河床冲淤、控制条件变化前后的点群应分期，各定一条（或涨落分支）临时曲线。</p>
+      </section>
+
+      <section class="panel">
+        <div class="panel-h">当前分期曲线
+          <button class="btn-mini" @click="addCurve">＋ 新建线</button>
+        </div>
+        <div class="curve-list">
+          <div v-for="c in activePeriodCurves" :key="c.id"
+               class="curve-row" :class="{active: c.id === activeCurveId}"
+               @click="selectCurve(c.id)">
+            <span class="curve-dot" :style="{background: c.color}"></span>
+            <div class="curve-info">
+              <div class="curve-name">{{ c.name }}</div>
+              <div class="curve-sub">{{ c.pointIds.length }} 点 · {{ branchLabel(c.branch) }}</div>
+            </div>
+            <span class="gate-icons">
+              <i v-for="g in curveGateStatus(c.id)" :key="g.key"
+                 class="gi" :class="g.pass === null ? 'na' : (g.pass ? 'ok' : 'bad')"
+                 :title="g.name + '：' + (g.pass === null ? '点数不足' : (g.pass ? '通过' : '不通过'))">
+                {{ g.pass === null ? '–' : (g.pass ? '✓' : '✕') }}
+              </i>
+            </span>
+          </div>
+          <div v-if="!activePeriodCurves.length" class="empty">该分期还没有曲线，点“新建线”或“自动定线”。</div>
+        </div>
+        <div class="curve-actions">
+          <button class="btn btn-primary btn-block" @click="autofitActive">自动定线（点群中心法）</button>
+          <button class="btn btn-block" @click="splitByPhase">按涨水 / 落水拆分定线</button>
+          <button class="btn btn-danger-ghost btn-block" @click="askDeleteCurve">删除当前曲线</button>
+        </div>
+      </section>
+    </aside>
+
+    <!-- ============ 中栏：图 ============ -->
+    <section class="chart-card panel">
+      <div class="chart-toolbar">
+        <div class="chart-title">
+          <span class="curve-swatch" :style="{background: activeCurve ? activeCurve.color : '#999'}"></span>
+          <span class="ct-name">{{ activeCurve ? activeCurve.name : '未选择曲线' }}</span>
+          <span v-if="evaluation && !evaluation.applicable" class="tag tag-warn">测点 {{ evaluation.n }} &lt; 10，三检仅供参考</span>
+          <span v-else-if="evaluation && evaluation.allPass" class="tag tag-ok">三关全过</span>
+          <span v-else class="tag tag-bad">检验未通过</span>
+          <span v-if="selectedKnot >= 0" class="knot-chip">
+            节点 #{{ selectedKnot + 1 }}：H={{ selectedKnotInfo.h }} / Q={{ selectedKnotInfo.q }}
+            <button class="chip-btn" @click="removeKnot(selectedKnot)">删除</button>
+          </span>
+        </div>
+        <div class="chart-toggles">
+          <span class="hist-group">
+            <button class="btn btn-sm" @click="undo" :disabled="!history.length" title="撤销（Ctrl+Z）">↶ 撤销</button>
+            <button class="btn btn-sm" @click="redo" :disabled="!future.length" title="重做（Ctrl+Shift+Z）">↷ 重做</button>
+          </span>
+          <label><input type="checkbox" v-model="showLoopLines"> 时序连线(绳套)</label>
+          <label><input type="checkbox" v-model="showResiduals"> 残差线</label>
+          <label><input type="checkbox" v-model="showLabels"> 水位标注</label>
+        </div>
+      </div>
+
+      <div class="ext-bar" v-if="activeCurve && evaluation">
+        <span class="ext-label">高水外延</span>
+        <input type="range" class="ext-range" min="0" :max="extMax" step="0.01"
+               :value="extSlider" @pointerdown="pushHistory" @input="onExtInput">
+        <span class="ext-val">外延 {{ extSlider.toFixed(2) }} m · 占实测变幅 {{ extRatioPct }}%</span>
+        <span class="tag" :class="extTier.cls">{{ extTier.text }}</span>
+        <span class="ext-cap">规范红线：高水外延 ≤ 实测流量所占水位变幅 30%</span>
+      </div>
+
+      <div class="chart-wrap" ref="chartWrap">
+        <svg ref="svg" viewBox="0 0 1000 680" preserveAspectRatio="xMidYMid meet"
+             class="chart-svg" @pointerleave="hideTip">
+          <!-- 网格 -->
+          <g class="grid">
+            <line v-for="h in yMinorTicks" :key="'ym'+h"
+                  :x1="G.ml" :x2="G.W - G.mr" :y1="Y(h)" :y2="Y(h)" class="grid-minor"/>
+            <line v-for="h in yMajorTicks" :key="'y'+h"
+                  :x1="G.ml" :x2="G.W - G.mr" :y1="Y(h)" :y2="Y(h)" class="grid-major"/>
+            <line v-for="q in xTicks" :key="'x'+q"
+                  :x1="X(q)" :x2="X(q)" :y1="G.mt" :y2="G.H - G.mb" class="grid-major"/>
+          </g>
+
+          <!-- 坐标轴 -->
+          <g class="axes">
+            <line :x1="G.ml" :x2="G.ml" :y1="G.mt" :y2="G.H - G.mb" class="axis"/>
+            <line :x1="G.ml" :x2="G.W - G.mr" :y1="G.H - G.mb" :y2="G.H - G.mb" class="axis"/>
+            <g v-for="q in xTicks" :key="'xt'+q">
+              <line :x1="X(q)" :x2="X(q)" :y1="G.H - G.mb" :y2="G.H - G.mb + 6" class="tick"/>
+              <text :x="X(q)" :y="G.H - G.mb + 24" text-anchor="middle" class="tick-label">{{ q }}</text>
+            </g>
+            <g v-for="h in yMajorTicks" :key="'yt'+h">
+              <line :x1="G.ml - 6" :x2="G.ml" :y1="Y(h)" :y2="Y(h)" class="tick"/>
+              <text :x="G.ml - 12" :y="Y(h) + 4" text-anchor="end" class="tick-label">{{ h.toFixed(1) }}</text>
+            </g>
+            <text :x="G.ml + G.pw / 2" :y="G.H - 18" text-anchor="middle" class="axis-title">流量 Q（m³/s，横坐标）</text>
+            <text :x="26" :y="G.mt + G.ph / 2" text-anchor="middle" class="axis-title"
+                  :transform="'rotate(-90 26 ' + (G.mt + G.ph / 2) + ')'">水位 H（m，纵坐标）</text>
+          </g>
+
+          <!-- 洪痕调查最高水位 -->
+          <g v-if="activePeriod && activePeriod.highWaterMark">
+            <line :x1="G.ml" :x2="G.W - G.mr" :y1="Y(activePeriod.highWaterMark.h)" :y2="Y(activePeriod.highWaterMark.h)"
+                  class="mark-line"/>
+            <text :x="G.W - G.mr" :y="Y(activePeriod.highWaterMark.h) - 8" text-anchor="end" class="mark-label">
+              {{ activePeriod.highWaterMark.label }}
+            </text>
+          </g>
+
+          <!-- 时序连线（绳套） -->
+          <g v-if="showLoopLines" class="loop-lines">
+            <path v-for="lp in loopPaths" :key="lp.key" :d="lp.d" class="loop-path"/>
+          </g>
+
+          <!-- 残差线 -->
+          <g v-if="showResiduals && evaluation" class="residuals">
+            <line v-for="(r, i) in evaluation.rows" :key="'rs'+i"
+                  :x1="X(r.qc)" :y1="Y(r.h)" :x2="X(r.q)" :y2="Y(r.h)"
+                  class="res-stem" :class="r.sign === 0 ? 'zero' : (r.sign > 0 ? 'pos' : 'neg')"/>
+          </g>
+
+          <!-- 同分期其他曲线 -->
+          <g class="other-curves">
+            <path v-for="c in inactiveCurves" :key="'oc'+c.id" :d="curvePath(c)"
+                  fill="none" :stroke="c.color" stroke-width="2" opacity="0.45" stroke-linecap="round"/>
+          </g>
+
+          <!-- 当前曲线：实测段实线 -->
+          <path v-if="activeCurve" :d="activeSolidD" fill="none" :stroke="activeCurve.color"
+                stroke-width="4" stroke-linecap="round" stroke-linejoin="round" class="main-curve"/>
+          <!-- 当前曲线：高水外延段虚线 -->
+          <path v-if="activeCurve && activeExtD" :d="activeExtD" fill="none" :stroke="activeCurve.color"
+                stroke-width="4" stroke-linecap="round" stroke-linejoin="round" stroke-dasharray="10 7" class="ext-curve"/>
+          <!-- 拖拽热区（抓住线即可拖） -->
+          <path v-if="activeCurve" :d="activeD" fill="none" stroke="transparent" stroke-width="22"
+                class="curve-hit" @pointerdown="startCurveDrag"/>
+
+          <!-- 外延端标注 -->
+          <g v-if="extEndKnot" class="ext-end-label">
+            <circle :cx="X(extEndKnot.q)" :cy="Y(extEndKnot.h)" r="5" :fill="activeCurve.color" stroke="#fff" stroke-width="2"/>
+            <text :x="X(extEndKnot.q) - 12" :y="Y(extEndKnot.h) - 12" text-anchor="end" class="ext-label-text">
+              外延端 H={{ extEndKnot.h.toFixed(2) }} / Q≈{{ Math.round(extEndKnot.q) }}
+            </text>
+          </g>
+
+          <!-- 节点手柄 -->
+          <g v-if="activeCurve" class="knots">
+            <g v-for="(k, i) in activeCurve.knots" :key="'k'+i"
+               @pointerdown="startKnotDrag($event, i)" @dblclick.stop @contextmenu.prevent="removeKnot(i)">
+              <circle :cx="X(k.q)" :cy="Y(k.h)" r="15" fill="transparent" class="knot-hit"/>
+              <circle :cx="X(k.q)" :cy="Y(k.h)" :r="selectedKnot === i ? 8.5 : 6"
+                      :fill="selectedKnot === i ? activeCurve.color : '#fff'"
+                      :stroke="activeCurve.color" stroke-width="2.6" class="knot-handle"/>
+              <text v-if="showLabels" :x="X(k.q)" :y="Y(k.h) - 12" text-anchor="middle" class="knot-label">{{ k.h.toFixed(2) }}</text>
+            </g>
+          </g>
+
+          <!-- 实测点 -->
+          <g class="points">
+            <circle v-for="p in periodPoints" :key="p.id"
+                    :cx="X(p.q)" :cy="Y(p.h)"
+                    :r="isMember(p) ? 5.6 : 4"
+                    :fill="phaseColor(p.phase)"
+                    :stroke="isMember(p) ? '#ffffff' : 'rgba(255,255,255,0.35)'"
+                    stroke-width="1.6"
+                    :opacity="isMember(p) ? 1 : 0.32"
+                    class="point"
+                    @pointerenter="showTip(p, $event)" @pointermove="moveTip($event)"
+                    @pointerleave="hideTip" @click="onPointClick(p)"/>
+            <text v-if="showLabels" v-for="p in memberPoints" :key="'pl'+p.id"
+                  :x="X(p.q) + 8" :y="Y(p.h) - 8" class="point-label">{{ p.h.toFixed(2) }}</text>
+          </g>
+        </svg>
+
+        <div class="tooltip" v-show="tip.visible" :style="{left: tip.x + 'px', top: tip.y + 'px'}">
+          <div class="tt-title" v-html="tip.title"></div>
+          <div v-html="tip.body"></div>
+        </div>
+      </div>
+      <div class="chart-hint-bar">操作：拖动曲线任意位置或节点改形状 · 双击曲线加点 · 右键节点删除 · 选中节点后 ↑↓←→ 微调（Shift 加速）· Ctrl+Z 撤销</div>
+
+      <div class="legend">
+        <span><i class="lg-dot" style="background:#e8590c"></i>涨水</span>
+        <span><i class="lg-dot" style="background:#7048e8"></i>洪峰</span>
+        <span><i class="lg-dot" style="background:#1971c2"></i>落水</span>
+        <span><i class="lg-dot" style="background:#868e96"></i>稳水</span>
+        <span><i class="lg-line"></i>定线（PCHIP 单调光滑）</span>
+        <span><i class="lg-line lg-dash"></i>高水外延</span>
+        <span><i class="lg-loop"></i>洪水时序连线（绳套）</span>
+        <span><i class="lg-mark"></i>洪痕调查水位</span>
+      </div>
+    </section>
+
+    <!-- ============ 右栏：检验结果 ============ -->
+    <aside class="side-right">
+      <section class="panel test-panel">
+        <div class="panel-h">三项检验结果
+          <span class="server-badge" :class="serverStatus.cls">{{ serverStatus.text }}</span>
+        </div>
+
+        <div class="verdict-banner" :class="verdictCls">
+          <template v-if="!evaluation">暂无曲线</template>
+          <template v-else-if="!evaluation.applicable">实测点 {{ evaluation.n }} 个，少于规范要求的 10 个，三项检验暂不判定</template>
+          <template v-else-if="evaluation.allPass">✓ 符号检验、适线检验、偏离数值检验全部接受原假设——定线正确</template>
+          <template v-else>✕ {{ failedGateNames }} 未通过；拖动曲线/节点修改后结果即时刷新</template>
+        </div>
+
+        <!-- 符号检验 -->
+        <div class="test-card" :class="cardCls(evaluation && evaluation.sign.pass)">
+          <div class="tc-head">
+            <span class="tc-icon">{{ iconOf(evaluation && evaluation.sign.pass) }}</span>
+            <div class="tc-title-wrap">
+              <div class="tc-name">① 符号检验</div>
+              <div class="tc-sub">曲线两侧测点数目是否均衡 · α=0.25</div>
+            </div>
+            <span class="tc-verdict">{{ evaluation ? evaluation.sign.verdict : '–' }}</span>
+          </div>
+          <div class="tc-stats">
+            <div><b class="pos-text">{{ evaluation ? evaluation.sign.nPlus : 0 }}</b><span>正偏离点</span></div>
+            <div><b class="neg-text">{{ evaluation ? evaluation.sign.nMinus : 0 }}</b><span>负偏离点</span></div>
+            <div><b>{{ evaluation ? evaluation.sign.nZero : 0 }}</b><span>恰在线上(各半)</span></div>
+            <div><b>{{ evaluation && evaluation.sign.u !== null ? evaluation.sign.u : '–' }}</b><span>u 统计量</span></div>
+          </div>
+          <div class="tc-crit">判据：u &lt; u₁₋α/₂ = <b>1.15</b>（表2.4.1-1）</div>
+          <div class="tc-rule">{{ evaluation ? evaluation.sign.rule : '' }}</div>
+        </div>
+
+        <!-- 适线检验 -->
+        <div class="test-card" :class="cardCls(evaluation && evaluation.fit.pass)">
+          <div class="tc-head">
+            <span class="tc-icon">{{ iconOf(evaluation && evaluation.fit.pass) }}</span>
+            <div class="tc-title-wrap">
+              <div class="tc-name">② 适线检验</div>
+              <div class="tc-sub">偏离正负号沿水位排列的变换次数 · α=0.05 单侧</div>
+            </div>
+            <span class="tc-verdict">{{ evaluation ? evaluation.fit.verdict : '–' }}</span>
+          </div>
+          <div class="seq-strip" v-if="evaluation">
+            <i v-for="(s, i) in evaluation.fit.seq" :key="i" :class="s > 0 ? 'seq-plus' : 'seq-minus'"
+               :title="'H序第' + (i+1) + '点：' + (s>0?'正偏离':'负偏离')"></i>
+          </div>
+          <div class="tc-stats">
+            <div><b>{{ evaluation ? evaluation.fit.changes : 0 }}</b><span>符号变换 k</span></div>
+            <div><b>{{ evaluation ? evaluation.fit.expected : '–' }}</b><span>期望≈(n−1)/2</span></div>
+            <div><b>{{ evaluation && evaluation.fit.u !== null ? evaluation.fit.u : '–' }}</b><span>u 统计量</span></div>
+            <div><b>{{ evaluation && evaluation.fit.needTest ? '是' : '免验' }}</b><span>是否需检验</span></div>
+          </div>
+          <div class="tc-crit">判据：u &lt; u₁₋α = <b>1.64</b>；k ≥ 半数时变换充分，规范规定不作此检验</div>
+          <div class="tc-rule">{{ evaluation ? evaluation.fit.rule : '' }}</div>
+        </div>
+
+        <!-- 偏离数值检验 -->
+        <div class="test-card" :class="cardCls(evaluation && evaluation.dev.pass)">
+          <div class="tc-head">
+            <span class="tc-icon">{{ iconOf(evaluation && evaluation.dev.pass) }}</span>
+            <div class="tc-title-wrap">
+              <div class="tc-name">③ 偏离数值检验</div>
+              <div class="tc-sub">平均相对偏离的学生氏 t 检验 · α=0.10 双尾</div>
+            </div>
+            <span class="tc-verdict">{{ evaluation ? evaluation.dev.verdict : '–' }}</span>
+          </div>
+          <div class="tc-stats">
+            <div><b>{{ evaluation && evaluation.dev.pBarPct !== null ? evaluation.dev.pBarPct : '–' }}%</b><span>平均相对偏离 p̄</span></div>
+            <div><b>{{ evaluation && evaluation.dev.sdPct !== null ? evaluation.dev.sdPct : '–' }}%</b><span>标准差 s</span></div>
+            <div><b>{{ evaluation && evaluation.dev.t !== null ? evaluation.dev.t : '–' }}</b><span>t 统计量</span></div>
+            <div><b>{{ evaluation && evaluation.dev.tCrit !== null ? evaluation.dev.tCrit : '–' }}</b><span>t 临界(df={{ evaluation ? evaluation.dev.df : 0 }})</span></div>
+          </div>
+          <div class="tc-crit">判据：|t| &lt; t₁₋α/₂(n−1)（表2.4.1-2，α=0.10 行）</div>
+          <div class="tc-rule">{{ evaluation ? evaluation.dev.rule : '' }}</div>
+        </div>
+
+        <!-- 绳套诊断 -->
+        <div class="test-card" :class="evaluation && evaluation.loop.suspected ? 'card-warn' : 'card-ok'">
+          <div class="tc-head">
+            <span class="tc-icon">{{ evaluation && evaluation.loop.suspected ? '!' : '~' }}</span>
+            <div class="tc-title-wrap">
+              <div class="tc-name">绳套诊断 <span class="mini-tag">咨询项</span></div>
+              <div class="tc-sub">同水位级涨水 / 落水点群系统分离</div>
+            </div>
+            <span class="tc-verdict">{{ evaluation && evaluation.loop.suspected ? '建议分枝' : '无明显绳套' }}</span>
+          </div>
+          <div v-if="evaluation && evaluation.loop.bandsWithBoth" class="band-bars">
+            <div v-for="b in evaluation.loop.bands" :key="b.hMid" class="band-row"
+                 :title="'H≈' + b.hMid + 'm：涨水中心 Q=' + b.riseQ + '（' + b.nRise + '点），落水 Q=' + b.fallQ + '（' + b.nFall + '点）'">
+              <span class="band-h">H{{ b.hMid }}</span>
+              <div class="band-track"><div class="band-fill"
+                   :style="{width: Math.min(100, Math.abs(b.sepPct) * 9) + '%', background: b.sepPct >= 0 ? '#e8590c' : '#1971c2'}"></div></div>
+              <span class="band-sep" :class="b.sepPct >= 0 ? 'pos-text' : 'neg-text'">{{ b.sepPct > 0 ? '+' : '' }}{{ b.sepPct }}%</span>
+            </div>
+            <div class="band-summary">共存水位级 {{ evaluation.loop.bandsWithBoth }} 档，涨水偏高同向 {{ evaluation.loop.consistent }} 档，平均分离 {{ evaluation.loop.meanSepPct }}%</div>
+          </div>
+          <p class="tc-reason">{{ evaluation ? evaluation.loop.reason : '' }}</p>
+        </div>
+
+        <!-- 精度指标 -->
+        <div class="test-card">
+          <div class="tc-head">
+            <span class="tc-icon">±</span>
+            <div class="tc-title-wrap">
+              <div class="tc-name">定线精度指标</div>
+              <div class="tc-sub">{{ metrics.classLabel }} · 单一曲线法（参考）</div>
+            </div>
+          </div>
+          <div class="metric-grid">
+            <div class="metric" :class="metrics.sysPass === null ? '' : (metrics.sysPass ? 'ok' : 'bad')">
+              <div class="m-val">{{ metrics.sysPct === null ? '–' : metrics.sysPct + '%' }}</div>
+              <div class="m-label">系统误差均值（限 ±{{ metrics.sysLimitPct }}%）</div>
+            </div>
+            <div class="metric" :class="metrics.randPass === null ? '' : (metrics.randPass ? 'ok' : 'bad')">
+              <div class="m-val">{{ metrics.randPct === null ? '–' : metrics.randPct + '%' }}</div>
+              <div class="m-label">随机不确定度≈2Se（限 ±{{ metrics.randLimitPct }}%）</div>
+            </div>
+            <div class="metric">
+              <div class="m-val">{{ metrics.sePct === null ? '–' : metrics.sePct + '%' }}</div>
+              <div class="m-label">相对偏离标准差 Se（n−2）</div>
+            </div>
+          </div>
+        </div>
+
+        <details class="resid-details">
+          <summary>残差明细表（{{ evaluation ? evaluation.rows.length : 0 }} 点，按水位排序）</summary>
+          <div class="resid-table-wrap">
+            <table class="resid-table">
+              <thead><tr><th>时间</th><th>H(m)</th><th>Q实测</th><th>Q线</th><th>偏离%</th><th>符号</th></tr></thead>
+              <tbody>
+                <tr v-for="(r, i) in (evaluation ? evaluation.rows : [])" :key="r.id + i">
+                  <td>{{ r.t || '–' }}</td>
+                  <td>{{ r.h.toFixed(2) }}</td>
+                  <td>{{ r.q.toFixed(1) }}</td>
+                  <td>{{ r.qc.toFixed(1) }}</td>
+                  <td :class="r.pct >= 0 ? 'pos-text' : 'neg-text'">{{ r.pct >= 0 ? '+' : '' }}{{ r.pct.toFixed(2) }}</td>
+                  <td>{{ r.sign > 0 ? '+' : (r.sign < 0 ? '−' : '0') }}</td>
+                </tr>
+              </tbody>
+            </table>
+          </div>
+        </details>
+        <p class="cite">依据 SL 247-1999《水文资料整编规范》§2.4.1（SL/T 247-2020 §5.4.1 沿用）与 T/HBSL《时序型水文定线技术规程》附录C；外延幅度见规范高水延长规定（≤实测水位变幅 30%）。</p>
+      </section>
+    </aside>
+  </main>
+
+  <!-- ============ 测点管理模态 ============ -->
+  <div class="modal-mask" v-if="modal.kind === 'points'" @click.self="modal.kind = null">
+    <div class="modal modal-wide">
+      <div class="modal-h">
+        <h2>测点数据 · {{ activePeriod ? activePeriod.name : '' }}</h2>
+        <button class="modal-x" @click="modal.kind = null">×</button>
+      </div>
+      <div class="modal-b">
+        <div class="point-add-form">
+          <input v-model="pointForm.t" placeholder="观测时间 2026-08-03 06:30" class="inp">
+          <input v-model.number="pointForm.h" type="number" step="0.01" placeholder="水位 H(m)" class="inp narrow">
+          <input v-model.number="pointForm.q" type="number" step="0.1" placeholder="流量 Q(m³/s)" class="inp narrow">
+          <select v-model="pointForm.phase" class="inp narrow">
+            <option value="rising">涨水</option>
+            <option value="peak">洪峰</option>
+            <option value="falling">落水</option>
+            <option value="steady">稳水</option>
+          </select>
+          <input v-model="pointForm.event" placeholder="洪水事件编号（如 e4）" class="inp narrow">
+          <button class="btn btn-primary" @click="addPoint">添加测点</button>
+        </div>
+
+        <div class="csv-row">
+          <textarea v-model="csvText" class="csv-area" rows="3"
+            placeholder="可粘贴 CSV：时间,水位,流量,水相(rising/falling/peak/steady)；也可选择文件导入"></textarea>
+          <div class="csv-ops">
+            <label class="btn">选择 CSV 文件<input type="file" accept=".csv,text/csv,text/plain" hidden @change="onCsvFile"></label>
+            <button class="btn btn-primary" @click="importCsv">解析导入</button>
+            <button class="btn" @click="exportCsv">导出本期 CSV</button>
+          </div>
+        </div>
+        <div v-if="importMsg" class="import-msg" :class="importMsg.cls">{{ importMsg.text }}</div>
+
+        <div class="point-table-wrap">
+          <table class="point-table">
+            <thead><tr>
+              <th>纳入当前线「{{ activeCurve ? activeCurve.name : '' }}」</th>
+              <th>时间</th><th>H(m)</th><th>Q(m³/s)</th><th>水相</th><th>事件</th><th>操作</th>
+            </tr></thead>
+            <tbody>
+              <tr v-for="p in modalPeriodPoints" :key="p.id">
+                <td class="center"><input type="checkbox" :checked="isMember(p)" @change="toggleMembership(p.id)"></td>
+                <td>{{ p.t }}</td>
+                <td>{{ p.h.toFixed(2) }}</td>
+                <td>{{ p.q.toFixed(1) }}</td>
+                <td>
+                  <select class="phase-select" :value="p.phase" @change="changePhase(p, $event)">
+                    <option value="rising">涨水</option>
+                    <option value="peak">洪峰</option>
+                    <option value="falling">落水</option>
+                    <option value="steady">稳水</option>
+                  </select>
+                </td>
+                <td>{{ p.event }}</td>
+                <td><button class="link-btn danger" @click="removePoint(p.id)">删除</button></td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+        <p class="hint">勾选框决定该点是否参与当前曲线的三检；同一点可同时属于分期单一线与涨/落支线。导入与增删会自动保存到 PHP 后端 data/store.json。</p>
+      </div>
+    </div>
+  </div>
+
+  <!-- ============ 分期管理模态 ============ -->
+  <div class="modal-mask" v-if="modal.kind === 'period'" @click.self="modal.kind = null">
+    <div class="modal">
+      <div class="modal-h"><h2>分期管理</h2><button class="modal-x" @click="modal.kind = null">×</button></div>
+      <div class="modal-b">
+        <div class="period-form">
+          <input v-model="periodForm.name" placeholder="分期名称（如：2026汛后冲刷线）" class="inp">
+          <div class="form-row">
+            <input v-model="periodForm.start" type="date" class="inp">
+            <input v-model="periodForm.end" type="date" class="inp">
+          </div>
+          <input v-model="periodForm.note" placeholder="冲淤/回水/水草等控制条件说明" class="inp">
+          <button class="btn btn-primary btn-block" @click="addPeriod">新增分期</button>
+        </div>
+        <div class="period-manage-list">
+          <div v-for="p in periods" :key="p.id" class="period-manage-row">
+            <span class="curve-dot" :style="{background: p.color}"></span>
+            <div class="pm-info"><b>{{ p.index }} {{ p.name }}</b><span>{{ p.start }} ~ {{ p.end }} · {{ periodPointCount(p.id) }} 点 / {{ curvesOfPeriod(p.id).length }} 线</span></div>
+            <button class="link-btn danger" @click="askDeletePeriod(p.id)">删除</button>
+          </div>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- ============ 通用确认模态 ============ -->
+  <div class="modal-mask" v-if="confirm.show" @click.self="confirm.show = false">
+    <div class="modal modal-sm">
+      <div class="modal-h"><h2>{{ confirm.title }}</h2></div>
+      <div class="modal-b"><p class="confirm-msg">{{ confirm.message }}</p>
+        <div class="modal-actions">
+          <button class="btn" @click="confirm.show = false">取消</button>
+          <button class="btn btn-danger" @click="runConfirm">确定</button>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- ============ Toast ============ -->
+  <div class="toast" v-if="toast">{{ toast }}</div>
+</div>
+
+<script src="vendor/vue.global.prod.js"></script>
+<script src="assets/math.js"></script>
+<script src="assets/app.js"></script>
+</body>
+</html>

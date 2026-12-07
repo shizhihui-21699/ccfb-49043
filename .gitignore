@@ -16,3 +16,9 @@ node_modules/
 __pycache__/
 .venv/
 venv/
+
+# 运行期数据（首次访问自动从种子生成）
+/data/store.json
+/data/store.json.tmp
+/data/vectors.json
+.DS_Store
